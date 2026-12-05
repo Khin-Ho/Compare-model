@@ -1,0 +1,147 @@
+import os
+import joblib
+import numpy as np
+import pandas as pd
+import shap
+import matplotlib.pyplot as plt
+
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+# ============================================================
+# V16.6：与旧 GradientBoosting SHAP 图对齐，并加入 Mean(|SHAP|) 特征重要性
+# ============================================================
+VERSION = "V16.6"
+DATA_PATH = r"E:\桌面\Milk\积分milk.xlsx"
+SAVE_FOLDER = r"E:\桌面\Milk\V16.6_results"
+RANDOM_STATE = 888
+os.makedirs(SAVE_FOLDER, exist_ok=True)
+
+# 1. 读取数据（与旧 SHAP 图使用相同的筛选方式）
+df = pd.read_excel(DATA_PATH).rename(columns={"PS(%)": "PS", "KOH(%)": "KOH"})
+df = df.dropna(subset=["HIX"]).copy()
+
+# 2. 特征工程（与 V15.1 的 GradientBoosting SHAP 图保持一致）
+df["Reaction_Intensity"] = df["PS"] * df["KOH"]
+df["Dosage_Ratio"] = df["PS"] / (df["KOH"] + 0.01)
+df["Degradation_Potential"] = (df["R1o"] + df["R2o"]) / (df["R5o"] + 0.01)
+df["R1o_R2o"] = df["R1o"] / (df["R2o"] + 0.01)
+df["R3o_R4o"] = df["R3o"] / (df["R4o"] + 0.01)
+df["Total_Fluorescence"] = df[["R1o", "R2o", "R3o", "R4o", "R5o"]].sum(axis=1)
+df["PS_R1o"] = df["PS"] * df["R1o"]
+df["KOH_R5o"] = df["KOH"] * df["R5o"]
+features = [
+    "PS", "KOH", "Reaction_Intensity", "Dosage_Ratio",
+    "Degradation_Potential", "R5o", "R1o_R2o", "R3o_R4o",
+    "Total_Fluorescence", "PS_R1o", "KOH_R5o",
+]
+
+# 3. 划分数据（与旧图使用相同的 HIX 目标、测试集比例和随机种子）
+X_train, X_test, y_train, y_test = train_test_split(
+    df[features].values, df["HIX"].values,
+    test_size=0.2, random_state=RANDOM_STATE,
+)
+scaler_x = StandardScaler()
+X_train_scaled = scaler_x.fit_transform(X_train)
+X_test_scaled = scaler_x.transform(X_test)
+
+# 4. 训练和评估
+model = GradientBoostingRegressor(
+    n_estimators=200, learning_rate=0.03, max_depth=3,
+    random_state=RANDOM_STATE,
+)
+model.fit(X_train_scaled, y_train)
+train_prediction = model.predict(X_train_scaled)
+test_prediction = model.predict(X_test_scaled)
+metrics = {
+    "Version": VERSION,
+    "Train_R2": r2_score(y_train, train_prediction),
+    "Test_R2": r2_score(y_test, test_prediction),
+    "MAE": mean_absolute_error(y_test, test_prediction),
+    "RMSE": np.sqrt(mean_squared_error(y_test, test_prediction)),
+}
+
+# 5. SHAP 和 Mean(|SHAP|)（图、表使用同一份测试集 SHAP 值）
+explainer = shap.TreeExplainer(model)
+shap_values = np.asarray(explainer.shap_values(X_test_scaled))
+mean_shap_values = np.abs(shap_values).mean(axis=0)
+shap_importance = pd.DataFrame(
+    {"Feature": features, "SHAP_Mean_Abs": mean_shap_values}
+).sort_values("SHAP_Mean_Abs", ascending=False).reset_index(drop=True)
+
+# 6. 大图：左侧 Mean(|SHAP|) 数值条形图，右侧为旧图同款 beeswarm
+feature_order = shap_importance["Feature"].tolist()
+feature_indices = [features.index(feature) for feature in feature_order]
+ordered_shap_values = shap_values[:, feature_indices]
+expected_value = float(np.asarray(explainer.expected_value).reshape(-1)[0])
+shap_explanation = shap.Explanation(
+    values=ordered_shap_values,
+    base_values=np.full(len(y_test), expected_value),
+    data=X_test_scaled[:, feature_indices],
+    feature_names=feature_order,
+)
+
+fig, (ax_importance, ax_beeswarm) = plt.subplots(
+    1,
+    2,
+    figsize=(15, 7),
+    gridspec_kw={"width_ratios": [1.2, 4]},
+    sharey=True,
+)
+y_positions = np.arange(len(feature_order)) + 0.5
+# Beeswarm reverses its vertical display order, so reverse bar lengths to keep rows aligned.
+ax_importance.barh(
+    y_positions,
+    shap_importance["SHAP_Mean_Abs"].to_numpy()[::-1],
+    color="#1683d8",
+    height=0.72,
+)
+ax_importance.set_yticks(y_positions, labels=feature_order)
+ax_importance.set_ylim(len(feature_order), 0)
+ax_importance.set_xlabel("Mean(|SHAP value|)")
+ax_importance.set_title("Feature importance")
+ax_importance.grid(axis="x", linestyle="--", alpha=0.35)
+ax_importance.set_axisbelow(True)
+
+shap.plots.beeswarm(
+    shap_explanation,
+    max_display=len(feature_order),
+    show=False,
+    plot_size=None,
+    ax=ax_beeswarm,
+)
+ax_beeswarm.tick_params(axis="y", labelleft=False)
+ax_beeswarm.set_xlabel("SHAP value (impact on model output)")
+fig.tight_layout()
+fig.savefig(
+    os.path.join(SAVE_FOLDER, "GradientBoosting_SHAP_Summary.png"),
+    dpi=300,
+    bbox_inches="tight",
+)
+plt.close(fig)
+
+# 7. 保存
+pd.DataFrame([metrics]).to_csv(
+    os.path.join(SAVE_FOLDER, "metrics.csv"), index=False, encoding="utf-8-sig"
+)
+shap_importance.to_csv(
+    os.path.join(SAVE_FOLDER, "GradientBoosting_Feature_Contribution.csv"),
+    index=False,
+    encoding="utf-8-sig",
+)
+pd.DataFrame(
+    {"Observed_HIX": y_test, "Predicted_HIX": test_prediction}
+).to_csv(
+    os.path.join(SAVE_FOLDER, "predictions.csv"),
+    index=False,
+    encoding="utf-8-sig",
+)
+joblib.dump(
+    {"model": model, "scaler_X": scaler_x, "features": features, "target": "HIX"},
+    os.path.join(SAVE_FOLDER, "model_package.pkl"),
+)
+print(pd.DataFrame([metrics]))
+print("\nMean(|SHAP|) feature importance:")
+print(shap_importance.to_string(index=False))

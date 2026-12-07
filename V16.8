@@ -1,0 +1,82 @@
+import os
+import joblib
+import numpy as np
+import pandas as pd
+
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.preprocessing import StandardScaler
+
+# ============================================================
+# V16.8：只对 GradientBoosting 做小范围网格搜索
+# ============================================================
+VERSION = "V16.8"
+DATA_PATH = r"E:\桌面\Milk\积分milk.xlsx"
+SAVE_FOLDER = r"E:\桌面\Milk\V16.8_results"
+RANDOM_STATE = 2497
+os.makedirs(SAVE_FOLDER, exist_ok=True)
+
+# 1. 读取数据
+df = pd.read_excel(DATA_PATH).rename(columns={"PS(%)": "PS", "KOH(%)": "KOH"})
+required_columns = ["PS", "KOH", "R1o", "R2o", "R3o", "R4o", "R5o", "HIX"]
+missing_columns = [c for c in required_columns if c not in df.columns]
+if missing_columns:
+    raise ValueError(f"缺少必要列: {missing_columns}")
+df = df.dropna(subset=required_columns).reset_index(drop=True)
+
+# 2. 构造复合 Y 和 X
+epsilon = 1e-8
+df["Reaction_Intensity"] = df["PS"] * df["KOH"]
+df["Dosage_Ratio"] = df["PS"] / (df["KOH"] + epsilon)
+df["Degradation_Potential"] = (df["R1o"] + df["R2o"]) / (df["R5o"] + epsilon)
+df["Humic_gain"] = df["R3o"] + df["R5o"]
+df["Labile_loss"] = df["R1o"] + df["R2o"] + df["R4o"]
+scaler_y = StandardScaler()
+y_parts = scaler_y.fit_transform(df[["HIX", "Humic_gain", "Labile_loss"]])
+df["Y"] = y_parts[:, 0] + y_parts[:, 1] - y_parts[:, 2]
+features = [
+    "PS", "KOH", "Reaction_Intensity", "Dosage_Ratio",
+    "Degradation_Potential", "R5o",
+]
+
+# 3. 划分和标准化
+X_train, X_test, y_train, y_test = train_test_split(
+    df[features], df["Y"], test_size=0.2, random_state=RANDOM_STATE
+)
+scaler_x = StandardScaler()
+X_train_scaled = scaler_x.fit_transform(X_train)
+X_test_scaled = scaler_x.transform(X_test)
+
+# 4. 小范围参数搜索
+parameter_grid = {
+    "n_estimators": [150, 200],
+    "learning_rate": [0.03, 0.05],
+    "max_depth": [2, 3],
+}
+search = GridSearchCV(
+    GradientBoostingRegressor(random_state=RANDOM_STATE),
+    parameter_grid,
+    cv=5,
+    scoring="r2",
+    n_jobs=1,
+)
+search.fit(X_train_scaled, y_train)
+model = search.best_estimator_
+test_prediction = model.predict(X_test_scaled)
+
+# 5. 评估和保存
+metrics = {
+    "Version": VERSION,
+    "Best_Params": str(search.best_params_),
+    "Test_R2": r2_score(y_test, test_prediction),
+    "MAE": mean_absolute_error(y_test, test_prediction),
+    "RMSE": np.sqrt(mean_squared_error(y_test, test_prediction)),
+}
+pd.DataFrame([metrics]).to_csv(os.path.join(SAVE_FOLDER, "metrics.csv"), index=False, encoding="utf-8-sig")
+pd.DataFrame({"Observed_Y": y_test, "Predicted_Y": test_prediction}).to_csv(
+    os.path.join(SAVE_FOLDER, "predictions.csv"), index=False, encoding="utf-8-sig"
+)
+joblib.dump({"model": model, "scaler_X": scaler_x, "scaler_Y": scaler_y, "features": features},
+            os.path.join(SAVE_FOLDER, "model_package.pkl"))
+print(pd.DataFrame([metrics]))

@@ -1,0 +1,77 @@
+import os
+import numpy as np
+import pandas as pd
+
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+# ============================================================
+# V16.10：增加排列重要性分析
+# ============================================================
+VERSION = "V16.10"
+DATA_PATH = r"E:\桌面\Milk\积分milk.xlsx"
+SAVE_FOLDER = r"E:\桌面\Milk\V16.10_results"
+RANDOM_STATE = 2497
+os.makedirs(SAVE_FOLDER, exist_ok=True)
+
+# 1. 读取数据并完成基本检查
+df = pd.read_excel(DATA_PATH)
+df = df.rename(columns={"PS(%)": "PS", "KOH(%)": "KOH"})
+required_columns = ["PS", "KOH", "R1o", "R2o", "R3o", "R4o", "R5o", "HIX"]
+missing_columns = [c for c in required_columns if c not in df.columns]
+if missing_columns:
+    raise ValueError(f"缺少必要列: {missing_columns}")
+df = df.dropna(subset=required_columns).reset_index(drop=True)
+
+# 2. 保留 V16.0 的 X 和复合 Y
+epsilon = 1e-8
+df["Reaction_Intensity"] = df["PS"] * df["KOH"]
+df["Dosage_Ratio"] = df["PS"] / (df["KOH"] + epsilon)
+df["Degradation_Potential"] = (df["R1o"] + df["R2o"]) / (df["R5o"] + epsilon)
+df["Humic_gain"] = df["R3o"] + df["R5o"]
+df["Labile_loss"] = df["R1o"] + df["R2o"] + df["R4o"]
+scaler_y = StandardScaler()
+y_parts = scaler_y.fit_transform(df[["HIX", "Humic_gain", "Labile_loss"]])
+df["Y"] = y_parts[:, 0] + y_parts[:, 1] - y_parts[:, 2]
+features = [
+    "PS", "KOH", "Reaction_Intensity", "Dosage_Ratio",
+    "Degradation_Potential", "R5o",
+]
+
+# 3. 划分并标准化
+X_train, X_test, y_train, y_test = train_test_split(
+    df[features], df["Y"], test_size=0.2, random_state=RANDOM_STATE
+)
+scaler_x = StandardScaler()
+X_train_scaled = scaler_x.fit_transform(X_train)
+X_test_scaled = scaler_x.transform(X_test)
+
+# 4. 训练模型
+model = GradientBoostingRegressor(
+    n_estimators=200, learning_rate=0.03, max_depth=3,
+    random_state=RANDOM_STATE,
+)
+model.fit(X_train_scaled, y_train)
+
+# 5. 计算排列重要性
+importance = permutation_importance(
+    model,
+    X_test_scaled,
+    y_test,
+    n_repeats=10,
+    random_state=RANDOM_STATE,
+    scoring="r2",
+)
+importance_table = pd.DataFrame({
+    "Feature": features,
+    "Mean_Importance": importance.importances_mean,
+    "Importance_STD": importance.importances_std,
+}).sort_values("Mean_Importance", ascending=False)
+importance_table.to_csv(
+    os.path.join(SAVE_FOLDER, "permutation_importance.csv"),
+    index=False,
+    encoding="utf-8-sig",
+)
+print(importance_table)

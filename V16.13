@@ -1,0 +1,89 @@
+import os
+import joblib
+import pandas as pd
+
+from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+# ============================================================
+# V16.13：训练复合 Y 模型，并对新样品进行预测
+# ============================================================
+VERSION = "V16.13"
+DATA_PATH = r"E:\桌面\Milk\积分milk.xlsx"
+NEW_SAMPLE_PATH = r"E:\桌面\Milk\new_sample.xlsx"
+SAVE_FOLDER = r"E:\桌面\Milk\V16.13_results"
+RANDOM_STATE = 2497
+os.makedirs(SAVE_FOLDER, exist_ok=True)
+
+required_columns = ["PS", "KOH", "R1o", "R2o", "R3o", "R4o", "R5o", "HIX"]
+feature_columns = [
+    "PS", "KOH", "Reaction_Intensity", "Dosage_Ratio",
+    "Degradation_Potential", "R5o",
+]
+epsilon = 1e-8
+
+
+def build_features(data):
+    """根据 V16.0 的规则构造 X 特征。"""
+    result = data.rename(
+        columns={"PS(%)": "PS", "KOH(%)": "KOH"}
+    ).copy()
+    result["Reaction_Intensity"] = result["PS"] * result["KOH"]
+    result["Dosage_Ratio"] = result["PS"] / (result["KOH"] + epsilon)
+    result["Degradation_Potential"] = (
+        result["R1o"] + result["R2o"]
+    ) / (result["R5o"] + epsilon)
+    return result
+
+
+# 1. 读取训练数据
+df = build_features(pd.read_excel(DATA_PATH))
+missing_columns = [c for c in required_columns if c not in df.columns]
+if missing_columns:
+    raise ValueError(f"训练数据缺少必要列: {missing_columns}")
+df = df.dropna(subset=required_columns).reset_index(drop=True)
+
+# 2. 构造复合 Y
+df["Humic_gain"] = df["R3o"] + df["R5o"]
+df["Labile_loss"] = df["R1o"] + df["R2o"] + df["R4o"]
+scaler_y = StandardScaler()
+y_parts = scaler_y.fit_transform(df[["HIX", "Humic_gain", "Labile_loss"]])
+df["Y"] = y_parts[:, 0] + y_parts[:, 1] - y_parts[:, 2]
+
+# 3. 划分训练集并训练
+X_train, X_test, y_train, y_test = train_test_split(
+    df[feature_columns], df["Y"], test_size=0.2, random_state=RANDOM_STATE
+)
+scaler_x = StandardScaler()
+X_train_scaled = scaler_x.fit_transform(X_train)
+X_test_scaled = scaler_x.transform(X_test)
+model = GradientBoostingRegressor(
+    n_estimators=200, learning_rate=0.03,
+    max_depth=3, random_state=RANDOM_STATE,
+)
+model.fit(X_train_scaled, y_train)
+
+# 4. 检查新样品文件
+if not os.path.exists(NEW_SAMPLE_PATH):
+    raise FileNotFoundError(f"找不到新样品文件: {NEW_SAMPLE_PATH}")
+new_sample = build_features(pd.read_excel(NEW_SAMPLE_PATH))
+new_missing = [c for c in feature_columns if c not in new_sample.columns]
+if new_missing:
+    raise ValueError(f"新样品缺少必要列: {new_missing}")
+new_sample = new_sample.dropna(subset=feature_columns)
+
+# 5. 预测并保存
+new_scaled = scaler_x.transform(new_sample[feature_columns])
+prediction = model.predict(new_scaled)
+pd.DataFrame({"Predicted_Y": prediction}).to_csv(
+    os.path.join(SAVE_FOLDER, "new_sample_predictions.csv"),
+    index=False,
+    encoding="utf-8-sig",
+)
+joblib.dump(
+    {"model": model, "scaler_X": scaler_x,
+     "scaler_Y": scaler_y, "features": feature_columns},
+    os.path.join(SAVE_FOLDER, "model_package.pkl"),
+)
+print(pd.DataFrame({"Predicted_Y": prediction}))

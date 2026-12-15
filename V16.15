@@ -1,0 +1,101 @@
+import json
+import os
+import numpy as np
+import pandas as pd
+
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import KFold, cross_val_score, train_test_split
+from sklearn.preprocessing import StandardScaler
+
+# ============================================================
+# V16.15：完整汇总版，保留复合 Y、模型对比和交叉验证
+# ============================================================
+VERSION = "V16.15"
+DATA_PATH = r"E:\桌面\Milk\积分milk.xlsx"
+SAVE_FOLDER = r"E:\桌面\Milk\V16.15_results"
+RANDOM_STATE = 2497
+os.makedirs(SAVE_FOLDER, exist_ok=True)
+
+# 1. 读取和清理
+df = pd.read_excel(DATA_PATH).rename(columns={"PS(%)": "PS", "KOH(%)": "KOH"})
+required_columns = ["PS", "KOH", "R1o", "R2o", "R3o", "R4o", "R5o", "HIX"]
+missing_columns = [c for c in required_columns if c not in df.columns]
+if missing_columns:
+    raise ValueError(f"缺少必要列: {missing_columns}")
+df = df.dropna(subset=required_columns).reset_index(drop=True)
+
+# 2. 构造 X
+epsilon = 1e-8
+df["Reaction_Intensity"] = df["PS"] * df["KOH"]
+df["Dosage_Ratio"] = df["PS"] / (df["KOH"] + epsilon)
+df["Degradation_Potential"] = (df["R1o"] + df["R2o"]) / (df["R5o"] + epsilon)
+
+# 3. 构造复合 Y
+df["Humic_gain"] = df["R3o"] + df["R5o"]
+df["Labile_loss"] = df["R1o"] + df["R2o"] + df["R4o"]
+scaler_y = StandardScaler()
+y_parts = scaler_y.fit_transform(df[["HIX", "Humic_gain", "Labile_loss"]])
+df["Y"] = y_parts[:, 0] + y_parts[:, 1] - y_parts[:, 2]
+features = [
+    "PS", "KOH", "Reaction_Intensity", "Dosage_Ratio",
+    "Degradation_Potential", "R5o",
+]
+
+# 4. 划分数据、标准化 X 和准备交叉验证
+X_train, X_test, y_train, y_test = train_test_split(
+    df[features], df["Y"], test_size=0.2, random_state=RANDOM_STATE
+)
+scaler_x = StandardScaler()
+X_train_scaled = scaler_x.fit_transform(X_train)
+X_test_scaled = scaler_x.transform(X_test)
+cross_validation = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+
+# 5. 训练多个模型
+models = {
+    "GradientBoosting": GradientBoostingRegressor(
+        n_estimators=200, learning_rate=0.03,
+        max_depth=3, random_state=RANDOM_STATE,
+    ),
+    "RandomForest": RandomForestRegressor(
+        n_estimators=200, max_depth=6,
+        random_state=RANDOM_STATE, n_jobs=1,
+    ),
+}
+results = []
+for name, model in models.items():
+    model.fit(X_train_scaled, y_train)
+    prediction = model.predict(X_test_scaled)
+    cv_scores = cross_val_score(
+        model, X_train_scaled, y_train,
+        cv=cross_validation, scoring="r2",
+    )
+    results.append({
+        "Model": name,
+        "Train_R2": r2_score(y_train, model.predict(X_train_scaled)),
+        "Test_R2": r2_score(y_test, prediction),
+        "CV_R2_Mean": cv_scores.mean(),
+        "CV_R2_STD": cv_scores.std(),
+        "MAE": mean_absolute_error(y_test, prediction),
+        "RMSE": np.sqrt(mean_squared_error(y_test, prediction)),
+    })
+
+# 6. 保存最终结果和报告
+results_df = pd.DataFrame(results).sort_values("Test_R2", ascending=False)
+results_df.to_csv(
+    os.path.join(SAVE_FOLDER, "final_model_results.csv"),
+    index=False,
+    encoding="utf-8-sig",
+)
+best_row = results_df.iloc[0]
+report = {
+    "version": VERSION,
+    "rows_used": len(df),
+    "features": features,
+    "best_model": best_row["Model"],
+    "best_test_r2": float(best_row["Test_R2"]),
+}
+with open(os.path.join(SAVE_FOLDER, "final_report.json"), "w", encoding="utf-8") as file:
+    json.dump(report, file, ensure_ascii=False, indent=2)
+print("V16.15 完成")
+print(results_df)

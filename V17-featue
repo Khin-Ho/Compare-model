@@ -1,0 +1,205 @@
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestRegressor
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+import shap
+
+# ====================== 路径 ======================
+DATA_PATH = r"E:\桌面\Milk\积分milk.xlsx"
+SAVE_FOLDER = r"E:\桌面\Milk\feature_analysis"
+os.makedirs(SAVE_FOLDER, exist_ok=True)
+
+# ====================== 读取数据 ======================
+df = pd.read_excel(DATA_PATH)
+
+# 统一列名
+df = df.rename(columns={
+    'PS(%)': 'PS',
+    'KOH(%)': 'KOH'
+})
+
+# ====================== 构建 Y（复合腐殖化指标） ======================
+df['Humic_gain'] = df['R3o'] + df['R5o']
+df['Labile_loss'] = df['R1o'] + df['R2o'] + df['R4o']
+
+scaler_Y = StandardScaler()
+Y_components = df[['HIX', 'Humic_gain', 'Labile_loss']]
+Y_z = scaler_Y.fit_transform(Y_components)
+
+df['Y'] = Y_z[:, 0] + Y_z[:, 1] - Y_z[:, 2]
+
+# ====================== 显式构建 X 派生特征（关键） ======================
+df['Reaction_Intensity'] = df['PS'] * df['KOH']
+df['Dosage_Ratio'] = df['PS'] / (df['KOH'] + 0.01)
+df['Degradation_Potential'] = (
+    (df['R1o'] + df['R2o']) / (df['R5o'] + 0.01)
+)
+
+# ====================== 候选 X 特征池 ======================
+candidate_features = [
+    'PS',
+    'KOH',
+    'Reaction_Intensity',
+    'Dosage_Ratio',
+    'Degradation_Potential',
+    'R1o', 'R2o', 'R3o', 'R4o', 'R5o',
+    'Humic_gain',
+    'Labile_loss',
+    'HIX'
+]
+
+# 防御式：只保留存在的列
+candidate_features = [c for c in candidate_features if c in df.columns]
+
+X = df[candidate_features].copy()
+y = df['Y'].values
+
+# ====================== 缺失值处理 ======================
+X = X.fillna(X.mean())
+
+# ====================== 1️⃣ 相关性热力图 ======================
+plt.figure(figsize=(12, 10))
+corr = X.corr()
+
+sns.heatmap(
+    corr,
+    cmap='coolwarm',
+    center=0,
+    square=True,
+    linewidths=0.5
+)
+
+plt.title("Correlation Heatmap of Candidate Features", fontsize=14)
+plt.tight_layout()
+plt.savefig(os.path.join(SAVE_FOLDER, "correlation_heatmap.png"), dpi=300)
+plt.close()
+
+# ====================== 2️⃣ VIF（多重共线性诊断） ======================
+X_scaled_vif = StandardScaler().fit_transform(X)
+
+vif_df = pd.DataFrame({
+    "Feature": X.columns,
+    "VIF": [
+        variance_inflation_factor(X_scaled_vif, i)
+        for i in range(X_scaled_vif.shape[1])
+    ]
+})
+
+vif_df.to_csv(
+    os.path.join(SAVE_FOLDER, "VIF_table.csv"),
+    index=False
+)
+
+# ====================== 3️⃣ 训练基准模型（RF） ======================
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y,
+    test_size=0.2,
+    random_state=2497
+)
+
+scaler_X = StandardScaler()
+X_train_scaled = scaler_X.fit_transform(X_train)
+X_test_scaled = scaler_X.transform(X_test)
+
+rf = RandomForestRegressor(
+    n_estimators=300,
+    max_depth=6,
+    random_state=2497
+)
+
+rf.fit(X_train_scaled, y_train)
+
+# ====================== 4️⃣ RF 特征重要性 ======================
+rf_importance = pd.DataFrame({
+    'Feature': X.columns,
+    'Importance': rf.feature_importances_
+}).sort_values(by='Importance', ascending=False)
+
+rf_importance.to_csv(
+    os.path.join(SAVE_FOLDER, "RF_feature_importance.csv"),
+    index=False
+)
+
+plt.figure(figsize=(8, 6))
+sns.barplot(
+    data=rf_importance,
+    x='Importance',
+    y='Feature'
+)
+plt.title("Random Forest Feature Importance")
+plt.tight_layout()
+plt.savefig(
+    os.path.join(SAVE_FOLDER, "RF_feature_importance.png"),
+    dpi=300
+)
+plt.close()
+
+# ====================== 5️⃣ SHAP 分析（稳定写法） ======================
+explainer = shap.TreeExplainer(rf)
+shap_values = explainer.shap_values(X_train_scaled)
+
+# SHAP bar
+shap.summary_plot(
+    shap_values,
+    X_train_scaled,
+    feature_names=X.columns,
+    plot_type="bar",
+    show=False,
+    max_display=15
+)
+plt.tight_layout()
+plt.savefig(
+    os.path.join(SAVE_FOLDER, "SHAP_bar.png"),
+    dpi=300
+)
+plt.close()
+
+# SHAP beeswarm
+shap.summary_plot(
+    shap_values,
+    X_train_scaled,
+    feature_names=X.columns,
+    show=False,
+    max_display=15
+)
+plt.tight_layout()
+plt.savefig(
+    os.path.join(SAVE_FOLDER, "SHAP_beeswarm.png"),
+    dpi=300
+)
+plt.close()
+
+# ====================== 6️⃣ SHAP 依赖图（前 3 个特征，彻底不报错） ======================
+top_features = rf_importance['Feature'].head(3).tolist()
+feature_index = {name: i for i, name in enumerate(X.columns)}
+
+for feat in top_features:
+    if feat not in feature_index:
+        continue
+
+    idx = feature_index[feat]
+
+    shap.dependence_plot(
+        idx,
+        shap_values,
+        X_train_scaled,
+        feature_names=X.columns,
+        show=False
+    )
+
+    plt.tight_layout()
+    plt.savefig(
+        os.path.join(SAVE_FOLDER, f"SHAP_dependence_{feat}.png"),
+        dpi=300
+    )
+    plt.close()
+
+print("✅ 特征工程 + 相关性 + VIF + SHAP 分析全部完成")
+print(f"📁 所有结果已保存至：{SAVE_FOLDER}")

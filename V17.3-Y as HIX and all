@@ -1,0 +1,253 @@
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestRegressor
+from statsmodels.stats.outliers_influence import variance_inflation_factor
+
+import shap
+
+# ====================== 路径 ======================
+DATA_PATH = r"E:\桌面\Milk\数据库-积分强度.xlsx"
+SAVE_FOLDER = r"E:\桌面\Milk\2"
+os.makedirs(SAVE_FOLDER, exist_ok=True)
+
+# ====================== 读取数据 ======================
+df = pd.read_excel(DATA_PATH)
+
+df = df.rename(columns={
+    'PS(%)': 'PS',
+    'KOH(%)': 'KOH'
+})
+
+# ====================== 派生特征 ======================
+df['Humic_gain'] = df['R3o'] + df['R5o']
+df['Labile_loss'] = df['R1o'] + df['R2o'] + df['R4o']
+
+df['Reaction_Intensity'] = df['PS'] * df['KOH']
+df['Reaction'] = df['PS'] + df['KOH']
+df['Dosage_Ratio'] = df['PS'] / (df['KOH'] + 0.01)
+df['Ratio'] = df['KOH'] / (df['PS'] + 0.01)
+df['DeltaT'] = df['Tmax'] - df['Tstart']
+df['Aromaticity_index'] = df['R5o'] / (df['R3o'] + 1e-6)
+df['Humic_ratio'] = (
+    (df['R3o'] + df['R5o']) /
+    (df['R1o'] + df['R2o'] + df['R4o'] + 1e-6)
+)
+df['Humic_shift_index'] = df['R5o'] / (df['R3o'] + df['R5o'] + 1e-6)
+
+df['Alkaline_humification_eff'] = (
+    (df['R3o'] + df['R5o']) /
+    (df['PS'] * df['KOH'] + 1e-6)
+)
+df['HIX_class'] = pd.qcut(
+    df['HIX'],
+    q=3,
+    labels=[0, 1, 2]  # 低 / 中 / 高
+)
+
+df['Degradation_Potential'] = (
+    (df['R1o'] + df['R2o']) / (df['R5o'] + 0.01)
+)
+df['PS_R1o'] = df['PS'] * df['R1o']
+df['PS_R2o'] = df['PS'] * df['R2o']
+df['KOH_R1o'] = df['KOH'] * df['R1o']
+df['KOH_R2o'] = df['KOH'] * df['R2o']
+
+# ======================================================
+# 1️⃣ 相关性分析（包含 HIX，用于机制探索）
+# ======================================================
+corr_features = [
+    'PS', 'KOH',
+    'R1o', 'R2o', 'R3o', 'R4o', 'R5o',
+    'R1', 'R2', 'R3', 'R4', 'R5',
+    'Humic_ratio','Humic_shift_index',
+    'Reaction_Intensity','Aromaticity_index',
+    'Dosage_Ratio','Humic_center',
+    'Degradation_Potential',
+    'DeltaT','Reaction','Ratio',
+    'Tstart','tmax(min)','Tenviroment','Tmax',
+    'HIX','PS_R1o','PS_R2o','KOH_R1o','KOH_R2o',
+]
+
+corr_features = [c for c in corr_features if c in df.columns]
+corr_df = df[corr_features].copy()
+corr_df = corr_df.fillna(corr_df.mean())
+
+plt.figure(figsize=(14, 12))
+corr = corr_df.corr()
+
+sns.heatmap(
+    corr,
+    cmap='coolwarm',
+    center=0,
+    square=True,
+    linewidths=0.5,
+    annot=True,
+    fmt=".2f",
+    annot_kws={"size": 8}
+)
+
+plt.title("Correlation Heatmap (Including HIX)", fontsize=15)
+plt.tight_layout()
+plt.savefig(
+    os.path.join(SAVE_FOLDER, "correlation_heatmap_with_HIX.png"),
+    dpi=300
+)
+plt.close()
+
+# ======================================================
+# 2️⃣ 建模数据（目标 = HIX，X 中不含 HIX）
+# ======================================================
+X_features = [
+    'PS', 'KOH',
+    'Reaction_Intensity',
+    'Dosage_Ratio',
+    'DeltaT',
+    'tmax(min)',
+    'Degradation_Potential',
+    'R1o', 'R2o', 'R3o', 'R4o', 'R5o',
+    'Humic_gain',
+    'Labile_loss','Reaction','Ratio',
+]
+
+X_features = [c for c in X_features if c in df.columns]
+
+X = df[X_features].copy()
+y = df['HIX_class'].values   # ⭐ 重点：SHAP 解释的是 HIX
+
+X = X.fillna(X.mean())
+
+# ======================================================
+# 3️⃣ VIF（多重共线性）
+# ======================================================
+X_scaled_vif = StandardScaler().fit_transform(X)
+
+vif_df = pd.DataFrame({
+    "Feature": X.columns,
+    "VIF": [
+        variance_inflation_factor(X_scaled_vif, i)
+        for i in range(X_scaled_vif.shape[1])
+    ]
+})
+
+vif_df.to_csv(
+    os.path.join(SAVE_FOLDER, "VIF_table.csv"),
+    index=False
+)
+
+# ======================================================
+# 4️⃣ Random Forest 训练
+# ======================================================
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y,
+    test_size=0.2,
+    random_state=2497
+)
+
+scaler_X = StandardScaler()
+X_train_scaled = scaler_X.fit_transform(X_train)
+X_test_scaled = scaler_X.transform(X_test)
+
+rf = RandomForestRegressor(
+    n_estimators=300,
+    max_depth=6,
+    random_state=2497
+)
+
+rf.fit(X_train_scaled, y_train)
+
+# ======================================================
+# 5️⃣ RF 特征重要性
+# ======================================================
+rf_importance = pd.DataFrame({
+    'Feature': X.columns,
+    'Importance': rf.feature_importances_
+}).sort_values(by='Importance', ascending=False)
+
+rf_importance.to_csv(
+    os.path.join(SAVE_FOLDER, "RF_feature_importance_HIX.csv"),
+    index=False
+)
+
+plt.figure(figsize=(8, 6))
+sns.barplot(
+    data=rf_importance,
+    x='Importance',
+    y='Feature'
+)
+plt.title("Random Forest Feature Importance (Target = HIX)")
+plt.tight_layout()
+plt.savefig(
+    os.path.join(SAVE_FOLDER, "RF_feature_importance_HIX.png"),
+    dpi=300
+)
+plt.close()
+
+# ======================================================
+# 6️⃣ SHAP（对 HIX 的解释）
+# ======================================================
+explainer = shap.TreeExplainer(rf)
+shap_values = explainer.shap_values(X_train_scaled)
+
+# —— SHAP 条形图
+shap.summary_plot(
+    shap_values,
+    X_train_scaled,
+    feature_names=X.columns,
+    plot_type="bar",
+    show=False,
+    max_display=15
+)
+plt.tight_layout()
+plt.savefig(
+    os.path.join(SAVE_FOLDER, "SHAP_bar_HIX.png"),
+    dpi=300
+)
+plt.close()
+
+# —— SHAP beeswarm
+shap.summary_plot(
+    shap_values,
+    X_train_scaled,
+    feature_names=X.columns,
+    show=False,
+    max_display=15
+)
+plt.tight_layout()
+plt.savefig(
+    os.path.join(SAVE_FOLDER, "SHAP_beeswarm_HIX.png"),
+    dpi=300
+)
+plt.close()
+
+# ======================================================
+# 7️⃣ SHAP 依赖图（前三重要特征）
+# ======================================================
+top_features = rf_importance['Feature'].head(3).tolist()
+feature_index = {name: i for i, name in enumerate(X.columns)}
+
+for feat in top_features:
+    idx = feature_index[feat]
+
+    shap.dependence_plot(
+        idx,
+        shap_values,
+        X_train_scaled,
+        feature_names=X.columns,
+        show=False
+    )
+
+    plt.tight_layout()
+    plt.savefig(
+        os.path.join(SAVE_FOLDER, f"SHAP_dependence_{feat}_HIX.png"),
+        dpi=300
+    )
+    plt.close()
+
+print("✅ 相关性（含 HIX）+ RF + SHAP（目标 = HIX）全部完成")
+print(f"📁 输出目录：{SAVE_FOLDER}")
